@@ -2,17 +2,18 @@
 # Launcher inside the container: every knob is an environment variable (.env), defaults are the measured ones.
 set -e
 MODEL=${MODEL:-/models/${CHECKPOINT:-q4-gptq-asym-c4-rot128}}
-SEQS=${SEQS:-16}                   # requests decoded together (they share the KV pool; one may use 256k)
-LEN=${LEN:-262144}                 # longest request (prompt + output)
+SEQS=${SEQS:-16}                   # requests decoded together (they share the KV pool; one may use nearly all of it)
 SPEC=${SPEC:-dflash}               # mtp1 | mtp2 | mtp3 | dflash | none
-# bytes of KV cache (~266k tokens): one 256k request needs 3.2 GiB with mtp2, 3.08 GiB with dflash, whose drafter takes the rest
+# 4-bit KV cache (patch 0013, tested with dflash) or fp8; longest request (prompt + output) that fits the pool
+[ "$SPEC" = dflash ] && KV=${KV:-rtx_kv4} || KV=${KV:-fp8}
+[ "$KV" = rtx_kv4 ] && LEN=${LEN:-491520} || LEN=${LEN:-262144}
+# bytes of KV cache: ~505k tokens with rtx_kv4, ~265k with fp8 (one 256k request: 3.2 GiB with mtp2, 3.08 GiB with dflash, whose drafter takes the rest)
 [ "$SPEC" = dflash ] && KVMEM=${KVMEM:-3350000000} || KVMEM=${KVMEM:-3500000000}
 DRAFTER=${DRAFTER:-/models/dflash2-int8}             # SPEC=dflash: quant/drafter_int8.py output
 DRAFT_SCHEDULE=${DRAFT_SCHEDULE:-[[1,3,4],[4,$SEQS,2]]}   # SPEC=dflash: [from, to running requests, draft tokens]
 NBT=${NBT:-2048}                   # max tokens per scheduler step (prefill chunk); lower = smoother decode under prefill
 WATERMARK=${WATERMARK:-0.1}        # share of the KV pool kept free when admitting next to running requests: fewer preemptions
-KV=${KV:-fp8}
-VISION=${VISION:-host}             # host: vision tower in pinned host RAM (keeps 256k) | gpu (~0.9 GiB less KV) | 0 text-only
+VISION=${VISION:-host}             # host: vision tower in pinned host RAM (costs no KV) | gpu (~0.9 GiB less KV) | 0 text-only
 IMAGE_PIXELS=${IMAGE_PIXELS:-1622400}   # images are resized to at most this many pixels (~1,600 tokens)
 IMAGES=${IMAGES:-50}               # images per request (agents resend all earlier screenshots)
 ALIASES=${ALIASES:-qwen4-35b-a3b}

@@ -1,14 +1,15 @@
 # Qwen4-35B-A3B on one RTX 3090
 
 [Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) (35B MoE, 3B active, 20B hashed n-gram table, MTP head)
-served from **one 24 GB RTX 3090** with **256k context**, **images**, **16 concurrent requests**, prefix caching and
-speculative decoding (DFlash2 or MTP): the official `vllm/vllm-openai:qwen4` image plus twelve small sm86 patches, and a single-card
+served from **one 24 GB RTX 3090** with **491k context** (4-bit KV cache), **images**, **16 concurrent requests**, prefix caching and
+speculative decoding (DFlash2 or MTP): the official `vllm/vllm-openai:qwen4` image plus thirteen small sm86 patches, and a single-card
 checkpoint quantized here (GPTQ-calibrated asymmetric INT4 experts on Hadamard-rotated inputs, INT8 dense, NVFP4
 n-gram table in host RAM).
 
 - OpenAI-compatible API: chat, completions, tool calls (`qwen4` parser), reasoning parser, strict JSON schema,
   streaming with usage. Model `qwen4-35b-a3b`. Default `reasoning_effort: low` (per request overridable).
-- One request up to 262,144 tokens; 16 requests decode together and share a 266k-token fp8 KV pool.
+- One request up to 491,520 tokens; 16 requests decode together and share a 505k-token pool with a 4-bit KV cache (patch 13).
+  `KV=fp8` goes back to 8 bits: 265k tokens, requests up to 262,144.
 - Images (up to 50 per request, resized to at most ~1.6 MP / ~1,600 tokens): the vision tower lives in host RAM, so
   it costs no KV; a new 1560x1040 image adds ~0.6 s, a repeated one is a prefix-cache hit.
 - Prefix caching for multi-turn, shared system prompts, partial prefixes and returns after eviction.
@@ -21,24 +22,27 @@ PCIe 3.0, SATA SSD.
 
 | | `SPEC=dflash` (default) | `SPEC=mtp2` |
 |---|---|---|
-| one request, unseen prompts (`bench/fresh_decode.py`, mean of 5): prose / code / JSON / agentic | 225-235 / **370-378** / **375-383** / **299-312** tok/s | **238** / 297-298 / 302-307 / 281-286 tok/s |
-| one request, returning a file with one small change (`bench/edit_decode.py`, mean of 6) | **513** tok/s | - |
-| everyone sends at once, ~2k prompts, 512 tokens (`bench/burst.py`, incl. prefill): 1 / 2 / 4 / 8 users | **222-266** / **355-358** / **463-474** / 540-546 tok/s | 233 / 346 / 429\* / 545\* tok/s |
-| the same with 12 / 16 users | 486-491 / 513-527 tok/s | **599** / 525\* tok/s |
-| everyone keeps sending (`bench/sustained.py`): 8 / 12 / 16 users | 565 / 531-566 / 533 tok/s | **586** / **613** / **583** tok/s |
-| 8k prompt: prefill / decode | 5,698 / 219 tok/s | 5,567 / **243** tok/s |
-| 131k prompt: prefill / decode | 5,771 / 196 tok/s | 5,405-5,552 / **209-227** tok/s |
+| one request, unseen prompts (`bench/fresh_decode.py`, mean of 5): prose / code / JSON / agentic | 225-235 / **370-378** / **373-383** / **299-312** tok/s | **238** / 297-298 / 302-307 / 281-286 tok/s |
+| one request, returning a file with one small change (`bench/edit_decode.py`, mean of 6) | **511-513** tok/s | - |
+| everyone sends at once, ~2k prompts, 512 tokens (`bench/burst.py`, incl. prefill): 1 / 2 / 4 / 8 users | **222-271** / **355-358** / **463-475** / 515-546 tok/s | 233 / 346 / 429\* / 545\* tok/s |
+| the same with 12 / 16 users | 486-533 / 513-536 tok/s | **599** / 525\* tok/s |
+| everyone keeps sending (`bench/sustained.py`): 8 / 12 / 16 users | 565 / 531-586 / 533 tok/s | **586** / **613** / **583** tok/s |
+| 8k prompt: prefill / decode | 6,032 / **245** tok/s | 5,567 / 243 tok/s |
+| 131k prompt: prefill / decode | 5,802 / 220 tok/s | 5,405-5,552 / **209-227** tok/s |
+| 237k prompt: prefill / decode | 5,503 / 237 tok/s | - |
 | decode total, 6 x 8k / 8 x 2k / 16 x 2k | 735 / 886 / not all 16 at once | **818 / 946 / 1,211** tok/s |
 | prefix-cache hit, time to first token (follow-up turn, shared system prompt, partial prefix, after eviction) | 0.09-0.18 s (cold 1.4 s) | 0.17-0.19 s |
 | new image, time to answer (512x512 / 1024x768 / 1560x1040) | 0.22 / 0.35 / 0.63 s | 0.39 / 0.39 / 0.62 s |
 | needle in a 243k-token prompt | 3/3 depths, 40-45 s to first token | 3/3 depths, ~47 s |
+| needle in a 481k-token prompt (4-bit KV) | 6/6 depths, 90-95 s to first token | - |
 | soak: 16 x 8k chats + a 200k prompt + a prompt_logprobs request + images, all at once | 18/18 ok | 18/18 ok |
 
-\* and all rows from "8k prompt" down: before the last kernel changes (GEMV/HC settings, patches 11 and 12), so on the low side.
+\* and, for `mtp2`, all rows from "8k prompt" down: before the last kernel changes (GEMV/HC settings, patches 11 and 12), so on the low side; so is
+"decode total" for `dflash`. `mtp2` was measured with the fp8 KV cache. The 4-bit cache does not change the speed: `dflash` ranges include both.
 
 `dflash` drafts 4 tokens with up to 3 running requests and 2 above that. Each request holds more recurrent-state copies, so
 about a dozen users at once is where `mtp2` wins. Text quality is the same: 96 chat answers judged by BF16 give NLL 0.212
-(dflash) against 0.216 and 0.223 (two mtp2 runs). Switch with `SPEC` and `KVMEM` in `.env`.
+(dflash) against 0.216 and 0.223 (two mtp2 runs). Switch with `SPEC`, `KVMEM`, `KV` and `LEN` in `.env` (`mtp2`: `KVMEM=3500000000 KV=fp8 LEN=262144`).
 
 ### Compared on the same machine
 
@@ -104,14 +108,15 @@ the NVIDIA container runtime, 32 GB RAM (11.5 GB of it pinned for the n-gram tab
 | variable | default | |
 |---|---|---|
 | `SEQS` | 16 | requests decoded together; they share the KV pool |
-| `LEN` | 262144 | longest request (prompt + output) |
-| `KVMEM` | 3350000000 | KV cache bytes (265k tokens). One 256k request needs 3.08 GiB with `dflash`; set 3500000000 for `mtp2` (3.2 GiB) |
+| `KV` | rtx_kv4 | KV cache format: `rtx_kv4` = 4 bits (505k-token pool; tested with `SPEC=dflash` only), `fp8` = 8 bits (265k). Default for other `SPEC`: fp8 |
+| `LEN` | 491520 | longest request (prompt + output); 262144 with `KV=fp8` |
+| `KVMEM` | 3350000000 | KV cache bytes. Set 3500000000 for `mtp2` |
 | `WATERMARK` | 0.1 | share of the KV pool kept free when a request is admitted next to running ones: fewer preemptions with 10+ users |
 | `NBT` | 2048 | prefill chunk per step: smaller keeps other requests decoding while a long prompt is read |
 | `SPEC` | dflash | `dflash`, `mtp1`, `mtp2`, `mtp3` or `none` (none: 143 tok/s single, 314k-token pool) |
 | `DRAFTER` / `DRAFT_SCHEDULE` | /models/dflash2-int8 / [[1,3,4],[4,16,2]] | `dflash` only: drafter path; [from, to running requests, draft tokens] |
 | `DEFAULT_EFFORT` | low | `reasoning_effort` when a request sets none (`xhigh`, `high`, `low`, `off`) |
-| `VISION` | host | `host`: images, vision tower (0.83 GiB) in pinned host RAM, 256k kept; `gpu`: on the GPU (needs ~0.9 GiB lower `KVMEM`, so `LEN` <= ~185k); `0`: text-only |
+| `VISION` | host | `host`: images, vision tower (0.83 GiB) in pinned host RAM, costs no KV; `gpu`: on the GPU (needs ~0.9 GiB lower `KVMEM` and a smaller `LEN`); `0`: text-only |
 | `IMAGE_PIXELS` / `IMAGES` | 1622400 / 50 | largest image after resizing (pixels) / images per request |
 | `BIND`, `PORT` | 127.0.0.1, 8000 | set `BIND=0.0.0.0` and `VLLM_API_KEY` to serve other machines |
 | `ALIASES` | `qwen4-35b-a3b` | served model name; several separated by spaces |
@@ -188,6 +193,11 @@ python quant/drafter_int8.py --src models/dflash2 --out models/dflash2-int8
     BF16 indexer part is launched on its own (48 -> 4 us per sparse-attention layer, 4-5% shorter steps). `RTX_QSA_FUSED=0`
     turns it off.
 
+13. `0013` 4-bit KV cache (`KV=rtx_kv4`): vLLM has no 4-bit cache for this model's sparse attention below SM89. K and V are rotated (random
+    signs and a 256-point Hadamard transform), stored as 16 levels placed for a Gaussian with the best of five BF16 scales per vector, and
+    stay rotated in the cache; Q is rotated once per row and the output once per head. 260 instead of 512 bytes per KV head and token. The
+    read kernel is faster than the fp8 one (27 instead of 37 us per layer for 5 rows, 3.4 instead of 4.7 ms for a 2,048-token chunk).
+
 Each kernel can be switched off (`RTX_HC_INT8=0`, `RTX_W8A16=0`, `RTX_SMALL_LINEAR=0`, `RTX_MTP_VOCAB=`).
 Effect on single-request decode (prose / code / JSON / agentic), measured on the earlier 64k / 8-slot configuration:
 stock + INT8 heads 164/229/239/217 -> +0002 167/236/249/223 -> +0003 183/253/261/236 -> +0004 209/274/280/257 tok/s.
@@ -221,6 +231,24 @@ harness cannot load, but noisier (each engine writes different continuations; ~0
 | llamAmpere v0.8.1, ATX 4.6 bpw GGUF | **95.8%** | **0.215** |
 | Morrowmake TensorFold, FITQ 3.20 bpw (text re-tokenized, no token ids from the server) | 91.3% | 0.323 |
 
+### 4-bit KV cache
+
+Same harness, this checkpoint, K and V replaced by what each cache format returns (`quality/kv_sim.py`). Change against the fp8 cache, in
+points of top-1 agreement with BF16 (standard error about 0.1 per column):
+
+| KV cache | pool | 40 texts x 1k tokens | 6 texts x 8k tokens | KL |
+|---|---|---|---|---|
+| fp8 | 265k | 0 | 0 | 0 |
+| **`rtx_kv4`** | **505k** | -0.34 | -0.22 | +0.003 |
+| 4 bits, evenly spaced levels | 505k | -0.56 | -0.57 | +0.005 to +0.007 |
+| 5 bits (not included here) | 409k | -0.22 | -0.25 | +0.001 to +0.003 |
+
+Positions where BF16 is >90% sure flip as often as with fp8. On the served model: NLL of the same 240k-token text 2.2916 against 2.2906 with fp8, no
+growth with depth (`bench/long_quality.py`); passages repeated up to 463k tokens later are predicted with 99.6-100% top-1; single values
+(ports, paths, versions, ids) asked from 12 realistic texts of 40k-220k tokens: 236 of 240 right against 239 with fp8, and 39 of 40 at 440k (`bench/lookup.py`).
+One artificial test was worse than with fp8: 300 near-identical records hidden in novels (235k tokens), thinking off, whole record at once: 12 of 100
+right against 18, mostly because the model refused to answer more often. If exact recall matters more to you than length, use `KV=fp8`.
+
 Decode path (measured on the first, symmetric checkpoint): greedy tokens from the server were judged by the BF16
 reference (`bench/decode_vs_ref.py`): where the
 decode and prefill paths disagree (2.5% of tokens, uncertain positions only), BF16 sides with each path equally
@@ -244,6 +272,7 @@ The scripts in `bench/` talk to `http://127.0.0.1:8000`. Most need only Python; 
 | `fresh_decode.py`, `edit_decode.py` | one request: unseen prompts; code edits |
 | `burst.py`, `sustained.py` | several users: all at once; steady load |
 | `serve_bench.py`, `needle.py`, `soak.py` | prefill, cache hits and long contexts; recall at 243k; everything at the same time |
+| `lookup.py`, `long_quality.py`, `endurance.py`, `gsm8k.py` | exact values from realistic long texts; text and recall up to the full context; growing conversations under load with a check for mixed-up answers; math |
 | `decode_check.py`, `decode_vs_ref.py`, `gen_judge.py` | correctness of the decode path; text quality judged by the BF16 model |
 
 `kernels/` holds the correctness tests and launch-setting sweeps of the patched kernels. Run them inside the built image with the
