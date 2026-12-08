@@ -1,0 +1,98 @@
+DFlash2 drafter: candidates scored over the frequent tokens only (RTX_DFLASH_VOCAB, default: the list patch 0004 uses
+for MTP; empty = full head), reading those INT8 head rows in place. Verification keeps the full head. Needs 0010.
+
+diff -ruN a11/vllm/model_executor/kernels/linear/mixed_precision/rtx_w8a16_rows.py b11/vllm/model_executor/kernels/linear/mixed_precision/rtx_w8a16_rows.py
+--- a11/vllm/model_executor/kernels/linear/mixed_precision/rtx_w8a16_rows.py	1970-01-01 01:00:00
++++ b11/vllm/model_executor/kernels/linear/mixed_precision/rtx_w8a16_rows.py	2026-12-07 19:35:48
+@@ -0,0 +1,44 @@
++"""[rtx3090] y = x @ w[ids]^T * s[ids] for an INT8 per-row head, reading the selected rows in place (no copy of them)."""
++import torch
++
++try:
++    from vllm.triton_utils import tl, triton
++except ImportError:  # standalone tests
++    import triton
++    import triton.language as tl
++
++
++@triton.jit
++def _rows_kernel(x_ptr, w_ptr, s_ptr, ids_ptr, y_ptr, M, N, K, stride_x, stride_y,
++                 BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr):
++    offs_n = tl.program_id(0) * BLOCK_N + tl.arange(0, BLOCK_N)
++    offs_m = tl.program_id(1) * BLOCK_M + tl.arange(0, BLOCK_M)
++    nmask = offs_n < N
++    mmask = offs_m < M
++    rows = tl.load(ids_ptr + offs_n, mask=nmask, other=0)
++    acc = tl.zeros([BLOCK_M, BLOCK_N], dtype=tl.float32)
++    for kk in tl.range(0, K, BLOCK_K):
++        offs_k = kk + tl.arange(0, BLOCK_K)
++        kmask = offs_k < K
++        x = tl.load(x_ptr + offs_m[:, None] * stride_x + offs_k[None, :], mask=mmask[:, None] & kmask[None, :], other=0.0)
++        w = tl.load(w_ptr + rows[:, None] * K + offs_k[None, :], mask=nmask[:, None] & kmask[None, :], other=0)
++        acc += tl.dot(x, tl.trans(w.to(tl.bfloat16)), out_dtype=tl.float32)
++    scale = tl.load(s_ptr + rows, mask=nmask, other=0.0).to(tl.float32)
++    tl.store(y_ptr + offs_m[:, None] * stride_y + offs_n[None, :], (acc * scale[None, :]).to(tl.bfloat16),
++             mask=mmask[:, None] & nmask[None, :])
++
++
++def w8a16_rows(x: torch.Tensor, w: torch.Tensor, s: torch.Tensor, ids: torch.Tensor) -> torch.Tensor:
++    """x [M, K] bf16, w [V, K] int8, s [V] fp32, ids [N] int64 -> [M, N] bf16."""
++    x2 = x.reshape(-1, x.shape[-1])
++    if x2.stride(-1) != 1:
++        x2 = x2.contiguous()
++    M, K = x2.shape
++    N = ids.shape[0]
++    y = torch.empty(M, N, dtype=torch.bfloat16, device=x.device)
++    if M == 0:
++        return y
++    bm = 16 if M <= 16 else 32
++    _rows_kernel[(triton.cdiv(N, 64), triton.cdiv(M, bm))](
++        x2, w, s, ids, y, M, N, K, x2.stride(0), y.stride(0), BLOCK_M=bm, BLOCK_N=64, BLOCK_K=128, num_warps=4, num_stages=3)
++    return y
+diff -ruN a11/vllm/model_executor/models/qwen3_dflash2.py b11/vllm/model_executor/models/qwen3_dflash2.py
+--- a11/vllm/model_executor/models/qwen3_dflash2.py	2026-12-07 19:07:41
++++ b11/vllm/model_executor/models/qwen3_dflash2.py	2026-12-07 19:35:48
+@@ -592,9 +592,43 @@
+     def compute_candidates(
+         self, hidden_states: torch.Tensor
+     ) -> tuple[torch.Tensor, torch.Tensor]:
++        sub = self._rtx_draft_head()
++        if sub is not None:
++            # [rtx3090] candidates from the frequent rows of the INT8 head only (a quarter of the memory reads); the
++            # target still verifies against its full head, so outputs are unchanged.
++            from vllm.model_executor.kernels.linear.mixed_precision.rtx_w8a16_rows import w8a16_rows
++
++            ids, w, s = sub
++            values, pos = torch.topk(w8a16_rows(hidden_states, w, s, ids), self.model.candidate_selector.top_k, dim=-1)
++            return ids[pos], values.float()
+         return self.candidate_logits_processor.get_top_k_tokens(
+             self.lm_head, hidden_states, self.model.candidate_selector.top_k
+         )
++
++    _rtx_sub = None
++    _rtx_sub_tried = False
++
++    def _rtx_draft_head(self):
++        """[rtx3090] (ids, int8 head, scales) for RTX_DFLASH_VOCAB, built once; the rows are read in place, not copied."""
++        if self._rtx_sub_tried:
++            return self._rtx_sub
++        if getattr(self, "lm_head", None) is None:
++            return None
++        self._rtx_sub_tried = True
++        import os
++
++        lp = self.candidate_logits_processor
++        path = os.environ.get("RTX_DFLASH_VOCAB", "/opt/qwen4-rtx3090/draft_vocab.pt")
++        w = getattr(self.lm_head, "weight_packed", None)
++        sc = getattr(self.lm_head, "weight_scale", None)
++        if not path or not os.path.exists(path) or w is None or w.dtype != torch.int8 or sc is None:
++            return None
++        if lp.scale != 1.0 or lp.soft_cap is not None:
++            return None
++        ids = torch.load(path).to(device=w.device, dtype=torch.long)
++        ids = ids[ids < min(w.shape[0], self.config.vocab_size)].unique()
++        self._rtx_sub = (ids, w, sc.reshape(-1).float())
++        return self._rtx_sub
+ 
+ 
+ EntryClass = DFlash2Qwen3ForCausalLM

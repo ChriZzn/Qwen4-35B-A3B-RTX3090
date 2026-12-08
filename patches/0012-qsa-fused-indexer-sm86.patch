@@ -1,0 +1,120 @@
+diff -ruN a12/vllm/models/qwen4_exp/nvidia/ops/rtx_qsa_prepare.py b12/vllm/models/qwen4_exp/nvidia/ops/rtx_qsa_prepare.py
+--- a12/vllm/models/qwen4_exp/nvidia/ops/rtx_qsa_prepare.py	1970-01-01 01:00:00
++++ b12/vllm/models/qwen4_exp/nvidia/ops/rtx_qsa_prepare.py	2026-12-07 23:42:02
+@@ -0,0 +1,54 @@
++"""Indexer half of the fused QSA prepare kernel for SM86 with an FP8 main cache.
++
++Upstream's `_qsa_prepare_kernel` does the indexer (Q norm/RoPE, group pooling + K norm/RoPE, raw-key ring) and the main
++attention (QK norm/RoPE, gate, K/V write) in one launch, and is disabled below SM89 because the main K/V write needs an fp8
++pointer. The indexer caches are BF16, so this launches the same kernel with the indexer programs only: the grid ends before the
++first main program, the main-attention arguments are BF16 placeholders that no program dereferences.
++"""
++import torch
++
++from vllm.triton_utils import triton
++
++from .qsa_prepare import _qsa_prepare_kernel
++
++
++def qsa_prepare_indexer(q, k, positions, cos_sin_cache, q_norm_weight, k_norm_weight, eps, q_out, state_cache, state_slots,
++                        state_block_table, query_start_loc, logical_positions, compressed_cache, compressed_slots,
++                        k_work_metadata, *, compress_ratio, mrope_section, rope_pos_offset) -> None:
++    num_tokens = q.shape[0]
++    if num_tokens == 0:
++        return
++    num_q_heads, head_dim = q_out.shape[1:]
++    assert q_out.dtype == state_cache.dtype == compressed_cache.dtype == cos_sin_cache.dtype == torch.bfloat16
++    assert cos_sin_cache.shape[-1] * 2 == head_dim and cos_sin_cache.is_contiguous()
++    assert q.shape == (num_tokens, num_q_heads * head_dim) and k.shape == (num_tokens, head_dim)
++    assert q.stride(-1) == k.stride(-1) == q_out.stride(-1) == state_cache.stride(-1) == compressed_cache.stride(-1) == 1
++    assert k_work_metadata.ndim == 2 and k_work_metadata.shape[1] == 2
++    assert rope_pos_offset is None or rope_pos_offset == head_dim
++    is_2d = positions.ndim == 2
++    if is_2d:
++        assert positions.shape == (3, num_tokens) and mrope_section
++        pos_axis, pos_token = positions.stride()
++    else:
++        assert positions.shape == (num_tokens,)
++        pos_axis, pos_token = 0, positions.stride(0)
++    section = tuple(mrope_section) if mrope_section else (0, 0, 0)
++    tile_h = 2 if num_tokens <= 4096 else 4  # as upstream
++    num_k_work = k_work_metadata.shape[0]
++    num_q_work = triton.cdiv(num_tokens, 2) * triton.cdiv(num_q_heads, tile_h)
++    _qsa_prepare_kernel[(num_k_work + num_q_work,)](
++        q, q.stride(0), k, k.stride(0), positions, pos_axis, pos_token, cos_sin_cache, q_norm_weight, k_norm_weight, eps,
++        q_out, q_out.stride(0), q_out.stride(1), state_cache, state_cache.stride(0), state_cache.stride(1), state_slots,
++        state_block_table, state_block_table.stride(0), query_start_loc, logical_positions, compressed_slots,
++        k_work_metadata, compressed_cache, compressed_cache.stride(0), compressed_cache.stride(1), num_tokens,
++        state_cache.shape[0], compressed_cache.shape[0], num_k_work,
++        HQ=num_q_heads, D=head_dim, TILE_T_Q=2, TILE_H_Q=tile_h, COMPRESS_RATIO=compress_ratio,
++        STATE_SIZE=state_cache.shape[1], COMP_PAGE_SIZE=compressed_cache.shape[1], IS_2D_POSITIONS=is_2d,
++        IS_K_MROPE=bool(mrope_section), CACHE_HAS_ROPE_POS=rope_pos_offset is not None, MROPE_H=section[1], MROPE_W=section[2],
++        # placeholders: no program reaches the main-attention branch
++        main_qkv_ptr=q, main_qkv_stride_token=q.stride(0), main_q_norm_weight_ptr=q_norm_weight,
++        main_k_norm_weight_ptr=k_norm_weight, main_eps=eps, main_q_out_ptr=q_out, main_gate_out_ptr=q_out,
++        main_cache_ptr=state_cache, main_cache_stride_block=state_cache.stride(0),
++        main_cache_stride_token=state_cache.stride(1), main_cache_stride_head=state_cache.stride(2),
++        main_slots_ptr=state_slots, main_k_scale=1.0, main_v_scale=1.0, MAIN_HQ=1, MAIN_HK=1, MAIN_D=head_dim,
++        MAIN_NVFP4=False, MAIN_PAGE_SIZE=state_cache.shape[1], launch_pdl=False, num_warps=1)
+diff -ruN a12/vllm/models/qwen4_exp/nvidia/qsa_indexer.py b12/vllm/models/qwen4_exp/nvidia/qsa_indexer.py
+--- a12/vllm/models/qwen4_exp/nvidia/qsa_indexer.py	2026-12-07 23:42:02
++++ b12/vllm/models/qwen4_exp/nvidia/qsa_indexer.py	2026-12-07 23:42:02
+@@ -2,6 +2,7 @@
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ """Qwen4Exp weight-free QSA indexer."""
+ 
++import os
+ from typing import TYPE_CHECKING, cast
+ 
+ import torch
+@@ -177,6 +178,12 @@
+                 "by the Qwen4Exp QSA indexer (only 'bf16' or 'fp8')."
+             )
+         self.indexer_dtype = indexer_dtype
++        # [rtx3090] SM86 + FP8 main cache: fuse the (BF16) indexer part only; RTX_QSA_FUSED=0 restores the separate kernels
++        self.rtx_fused_indexer = (
++            self.use_fused_pre_indexer
++            and indexer_dtype == torch.bfloat16
++            and os.environ.get("RTX_QSA_FUSED", "1") != "0"
++        )
+         self.raw_key_cache = QSARawKeyCache(
+             head_size=self.index_head_dim,
+             dtype=torch.bfloat16,
+@@ -328,6 +335,37 @@
+                 main_k_scale=attn._k_scale_float,
+                 main_v_scale=attn._v_scale_float,
+                 main_nvfp4=attn.kv_cache_dtype == "nvfp4",
++            )
++        elif self.rtx_fused_indexer:  # [rtx3090]
++            from .ops.rtx_qsa_prepare import qsa_prepare_indexer
++
++            q = projected_q.new_empty(
++                num_tokens, self.index_n_heads, self.index_head_dim
++            )
++            qsa_prepare_indexer(
++                projected_q,
++                raw_keys,
++                positions,
++                self.rotary_emb.cos_sin_cache,
++                self.q_layernorm.weight,
++                self.k_layernorm.weight,
++                self.q_layernorm.variance_epsilon,
++                q,
++                raw_key_state_cache.kv_cache,
++                raw_metadata.slot_mapping,
++                raw_metadata.block_table,
++                raw_metadata.query_start_loc,
++                raw_metadata.logical_positions,
++                compressed_key_cache,
++                compressed_metadata.slot_mapping,
++                compressed_metadata.k_work_metadata,
++                compress_ratio=self.compress_ratio,
++                mrope_section=getattr(self.rotary_emb, "mrope_section", None),
++                rope_pos_offset=(
++                    raw_key_state_cache.rope_position_offset
++                    if raw_key_state_cache.rope_position_cache is not None
++                    else None
++                ),
+             )
+         else:
+             # Unfused reference path

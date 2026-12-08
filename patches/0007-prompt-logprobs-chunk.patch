@@ -1,0 +1,19 @@
+Prompt logprobs in chunks of 128 positions instead of 1024 (VLLM_PROMPT_LOGPROBS_CHUNK): the 1024-row logits
+(~0.5 GB bf16 + ~1 GB fp32) ran a 24 GB card with a 256k KV pool out of memory. Same outputs, lower peak.
+
+diff -ruN a7/vllm/v1/worker/gpu/sample/prompt_logprob.py b7/vllm/v1/worker/gpu/sample/prompt_logprob.py
+--- a7/vllm/v1/worker/gpu/sample/prompt_logprob.py	2026-12-06 22:07:56
++++ b7/vllm/v1/worker/gpu/sample/prompt_logprob.py	2026-12-06 22:07:56
+@@ -17,7 +17,11 @@
+     compute_topk_scores,
+ )
+ 
+-CHUNK_SIZE = 1024
++# [rtx3090] 1024 rows of full-vocabulary logits (~0.5 GB bf16 + ~1 GB fp32 for the top-k) do not fit next to a
++# 256k KV pool on 24 GB: a single prompt_logprobs request crashed the engine. 128 rows: ~60 MB + ~127 MB.
++import os as _os
++
++CHUNK_SIZE = int(_os.environ.get("VLLM_PROMPT_LOGPROBS_CHUNK", "128"))
+ # Cap rows x k per torch.topk call, whose workspace grows with both (~5.5 GiB
+ # for 1024 rows at a 152k vocab). Only splits chunks when k is very large.
+ TOPK_MAX_ELEMENTS = 64 << 20

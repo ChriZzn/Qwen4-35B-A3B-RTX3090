@@ -1,0 +1,47 @@
+Vision tower in host RAM (--cpu-offload-params visual) without the per-tile PCIe re-reads: each ViT block and merger
+copies its weights to the GPU once per call. Keeps vision + 256k context on 24 GB. No effect without offloading.
+
+Binary files a9/vllm/model_executor/models/__pycache__/qwen3_vl.cpython-315.pyc and b9/vllm/model_executor/models/__pycache__/qwen3_vl.cpython-315.pyc differ
+diff -ruN a9/vllm/model_executor/models/qwen3_vl.py b9/vllm/model_executor/models/qwen3_vl.py
+--- a9/vllm/model_executor/models/qwen3_vl.py	2026-12-07 08:37:33
++++ b9/vllm/model_executor/models/qwen3_vl.py	2026-12-07 08:37:55
+@@ -566,6 +566,28 @@
+         return out
+ 
+ 
++def _rtx_stage_uva_forward(module: nn.Module) -> bool:
++    """[rtx3090] Weights offloaded with --cpu-offload-params are UVA views of pinned host memory: every GEMM tile
++    reads them over PCIe again, ~50 times per weight for a large image. Copy this module's offloaded weights to the
++    GPU once per call instead (one sequential PCIe read, <= 61 MB alive at a time), run, and drop them."""
++    names = [n for n, p in module.named_parameters() if getattr(p, "_vllm_is_uva_offloaded", False)]
++    if not names:
++        return False
++    original_forward = module.forward
++
++    def forward(*args, **kwargs):
++        params = dict(module.named_parameters())
++        staged = {n: params[n].detach().clone() for n in names}
++        module.forward = original_forward
++        try:
++            return torch.func.functional_call(module, staged, args, kwargs, tie_weights=False, strict=False)
++        finally:
++            module.forward = forward
++
++    module.forward = forward
++    return True
++
++
+ class Qwen3_VisionTransformer(nn.Module):
+     hf_to_vllm_mapper = WeightsMapper(
+         orig_to_new_stacked={
+@@ -874,6 +896,10 @@
+         *,
+         encoder_metadata: dict[str, torch.Tensor] | None = None,
+     ) -> torch.Tensor:
++        if not getattr(self, "_rtx_staged", False):  # [rtx3090] host-offloaded tower: stage weights per module
++            self._rtx_staged = True
++            for m in [self.patch_embed, *self.blocks, self.merger, *self.deepstack_merger_list]:
++                _rtx_stage_uva_forward(m)
+         hidden_states = self.input_norm(
+             x.to(device=self.device, non_blocking=True), self.dtype
+         )

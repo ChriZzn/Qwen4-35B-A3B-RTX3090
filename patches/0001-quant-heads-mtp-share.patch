@@ -1,0 +1,81 @@
+diff -ru a/vllm/models/qwen4_exp/nvidia/model.py b/vllm/models/qwen4_exp/nvidia/model.py
+--- a/vllm/models/qwen4_exp/nvidia/model.py	2026-12-06 13:18:33
++++ b/vllm/models/qwen4_exp/nvidia/model.py	2026-12-06 13:18:33
+@@ -525,8 +525,12 @@
+             self.topk_indices_buffer = None
+         self.embed_tokens: VocabParallelEmbedding | PPMissingLayer
+         if get_pp_group().is_first_rank:
++            # [rtx3090] quantizable token embedding (compressed-tensors WNA16 INT)
+             self.embed_tokens = VocabParallelEmbedding(
+-                self.vocab_size, config.hidden_size
++                self.vocab_size,
++                config.hidden_size,
++                quant_config=vllm_config.quant_config,
++                prefix=maybe_prefix(prefix, "embed_tokens"),
+             )
+         else:
+             self.embed_tokens = PPMissingLayer()
+@@ -846,9 +850,11 @@
+         )
+         self.lm_head: ParallelLMHead | PPMissingLayer
+         if get_pp_group().is_last_rank:
++            # [rtx3090] quantizable lm_head (compressed-tensors WNA16 INT)
+             self.lm_head = ParallelLMHead(
+                 config.vocab_size,
+                 config.hidden_size,
++                quant_config=self.quant_config,
+                 prefix=maybe_prefix(prefix, "lm_head"),
+             )
+         else:
+diff -ru a/vllm/models/qwen4_exp/nvidia/mtp.py b/vllm/models/qwen4_exp/nvidia/mtp.py
+--- a/vllm/models/qwen4_exp/nvidia/mtp.py	2026-12-06 13:18:33
++++ b/vllm/models/qwen4_exp/nvidia/mtp.py	2026-12-06 13:18:33
+@@ -200,7 +200,9 @@
+         self.hidden_size = config.hidden_size
+         self.hc_count = config.hc_count
+ 
+-        self.embed_tokens = VocabParallelEmbedding(self.vocab_size, self.hidden_size)
++        # [rtx3090] no own copy: the proposer installs the target's (possibly
++        # quantized) embedding, saving 1 GiB of BF16 on a 24 GB card.
++        self.embed_tokens = None
+         draft_vllm_config = _make_draft_vllm_config(
+             vllm_config,
+             self.mtp_start_layer_idx,
+@@ -434,6 +436,8 @@
+ 
+ 
+ class Qwen4ExpMTP(nn.Module, SupportsHCSP, SupportsPP, Qwen4ExpMixtureOfExperts):
++    # [rtx3090] share the target's embedding and lm_head instead of loading copies
++    has_own_embed_tokens = False
+     packed_modules_mapping = {
+         "qkv_proj": ["q_proj", "k_proj", "v_proj"],
+         "gate_up_proj": ["gate_proj", "up_proj"],
+@@ -458,14 +462,8 @@
+             prefix=maybe_prefix(prefix, "mtp"),
+         )
+ 
+-        if config.tie_word_embeddings:
+-            self.lm_head = self.model.embed_tokens
+-        else:
+-            self.lm_head = ParallelLMHead(
+-                config.vocab_size,
+-                config.hidden_size,
+-                prefix=maybe_prefix(prefix, "lm_head"),
+-            )
++        # [rtx3090] the proposer installs the target lm_head (share_target_lm_head)
++        self.lm_head = None
+ 
+         self.logits_processor = LogitsProcessor(config.vocab_size)
+         self.make_empty_intermediate_tensors = (
+@@ -504,7 +502,10 @@
+         def remap_weight_names():
+             for name, weight in weights:
+                 remapped_name = _remap_mtp_weight_name(name)
+-                if remapped_name is not None:
++                # [rtx3090] embedding and lm_head come from the target model
++                if remapped_name is not None and not remapped_name.startswith(
++                    ("lm_head.", "model.embed_tokens.")
++                ):
+                     yield remapped_name, weight
+ 
+         mapper = WeightsMapper(

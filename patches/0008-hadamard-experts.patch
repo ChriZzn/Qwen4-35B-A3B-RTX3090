@@ -1,0 +1,131 @@
+Hadamard-rotated experts (quant/gptq_convert.py --rotate N): rotate the MoE input and the routed experts' intermediate
+in blocks of N with one fused Triton kernel each, when config.quantization_config.rtx_hadamard is set; no effect otherwise.
+
+diff -ruN a8/vllm/model_executor/kernels/rtx_hadamard.py b8/vllm/model_executor/kernels/rtx_hadamard.py
+--- a8/vllm/model_executor/kernels/rtx_hadamard.py	1970-01-01 01:00:00
++++ b8/vllm/model_executor/kernels/rtx_hadamard.py	2026-12-07 00:31:22
+@@ -0,0 +1,57 @@
++"""[rtx3090] Block-Hadamard rotation y = x @ blockdiag(H_b) / sqrt(b) for bf16 activations, one launch.
++
++Experts quantized as W @ R (quant/gptq_convert.py --rotate b) need their inputs rotated the same way: the MoE input
++(decoder layer) and the routed experts' intermediate (marlin MoE, in place). H is the exact +-1 Sylvester matrix in
++bf16; the product runs on tensor cores with fp32 accumulation and the 1/sqrt(b) scale is applied in fp32.
++"""
++import torch
++
++try:
++    from vllm.triton_utils import tl, triton
++except ImportError:  # standalone tests
++    import triton
++    import triton.language as tl
++
++_H = {}
++
++
++def _pm1_hadamard(b: int, device) -> torch.Tensor:
++    key = (b, str(device))
++    h = _H.get(key)
++    if h is None:
++        m = torch.ones(1, 1)
++        while m.shape[0] < b:
++            m = torch.cat([torch.cat([m, m], 1), torch.cat([m, -m], 1)], 0)
++        h = m.to(device=device, dtype=torch.bfloat16).contiguous()
++        _H[key] = h
++    return h
++
++
++@triton.jit
++def _block_hadamard_kernel(x_ptr, h_ptr, y_ptr, M, stride_x, stride_y, scale, B: tl.constexpr, BLOCK_M: tl.constexpr):
++    pid_m = tl.program_id(0)
++    blk = tl.program_id(1)
++    offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
++    offs_b = tl.arange(0, B)
++    mask = (offs_m < M)[:, None]
++    x = tl.load(x_ptr + offs_m[:, None] * stride_x + blk * B + offs_b[None, :], mask=mask, other=0.0)
++    h = tl.load(h_ptr + offs_b[:, None] * B + offs_b[None, :])
++    acc = tl.dot(x, h, out_dtype=tl.float32) * scale
++    tl.store(y_ptr + offs_m[:, None] * stride_y + blk * B + offs_b[None, :], acc.to(tl.bfloat16), mask=mask)
++
++
++def block_hadamard(x: torch.Tensor, b: int = 128, out: torch.Tensor | None = None) -> torch.Tensor:
++    """x [..., D] bf16 (D % b == 0, last dim contiguous). out may be x itself (each tile is read before written)."""
++    assert x.dtype == torch.bfloat16 and x.shape[-1] % b == 0
++    x2 = x.reshape(-1, x.shape[-1])
++    if x2.stride(-1) != 1:
++        x2 = x2.contiguous()
++    y = torch.empty_like(x2) if out is None else out.reshape(-1, x.shape[-1])
++    M, D = x2.shape
++    if M == 0:
++        return y.reshape(x.shape)
++    bm = 16 if M <= 16 else (32 if M <= 64 else 64)
++    _block_hadamard_kernel[(triton.cdiv(M, bm), D // b)](
++        x2, _pm1_hadamard(b, x.device), y, M, x2.stride(0), y.stride(0), 1.0 / b**0.5, B=b, BLOCK_M=bm,
++        num_warps=4)
++    return y.reshape(x.shape)
+diff -ruN a8/vllm/model_executor/layers/fused_moe/experts/marlin_moe.py b8/vllm/model_executor/layers/fused_moe/experts/marlin_moe.py
+--- a8/vllm/model_executor/layers/fused_moe/experts/marlin_moe.py	2026-12-06 23:32:29
++++ b8/vllm/model_executor/layers/fused_moe/experts/marlin_moe.py	2026-12-07 00:31:01
+@@ -56,6 +56,9 @@
+ from vllm.scalar_type import ScalarType, scalar_types
+ 
+ 
++# [rtx3090] set by the Qwen4 model when its checkpoint was quantized with Hadamard-rotated experts
++RTX_HADAMARD_BLOCK = 0
++
+ def _fused_marlin_moe(
+     hidden_states: torch.Tensor,
+     w1: torch.Tensor,
+@@ -163,6 +166,12 @@
+             topk_ids=topk_ids,
+             expert_map=expert_map,
+         )
++
++    if RTX_HADAMARD_BLOCK and N % RTX_HADAMARD_BLOCK == 0:
++        # [rtx3090] down_proj quantized as W2 @ R: rotate its input (the activation output) in blocks
++        from vllm.model_executor.kernels.rtx_hadamard import block_hadamard
++
++        block_hadamard(intermediate_cache2, RTX_HADAMARD_BLOCK, out=intermediate_cache2)
+ 
+     if output is None:
+         output = intermediate_cache3
+diff -ruN a8/vllm/models/qwen4_exp/nvidia/model.py b8/vllm/models/qwen4_exp/nvidia/model.py
+--- a8/vllm/models/qwen4_exp/nvidia/model.py	2026-12-06 23:32:29
++++ b8/vllm/models/qwen4_exp/nvidia/model.py	2026-12-07 00:31:01
+@@ -269,6 +269,13 @@
+     return config.indexer_budget // config.indexer_compress_ratio
+ 
+ 
++def _rtx_rotate(x: torch.Tensor, block: int) -> torch.Tensor:
++    """x @ R with R = blockdiag(H_block) / sqrt(block): matches experts quantized as W @ R (gptq_convert --rotate)."""
++    from vllm.model_executor.kernels.rtx_hadamard import block_hadamard
++
++    return block_hadamard(x, block)
++
++
+ class Qwen4ExpDecoderLayer(nn.Module):
+     def __init__(
+         self,
+@@ -283,6 +290,14 @@
+ 
+         self.config = config
+         self.layer_type = layer_type
++        # [rtx3090] experts quantized as W @ R (block Hadamard over their input): the MoE input is rotated here
++        # and the routed experts' intermediate in marlin_moe (the router and shared expert are folded offline)
++        qcfg = getattr(vllm_config.model_config.hf_config, "quantization_config", None)
++        self._rtx_rot = int((qcfg or {}).get("rtx_hadamard", 0) or 0) if isinstance(qcfg, dict) else 0
++        if self._rtx_rot:
++            from vllm.model_executor.layers.fused_moe.experts import marlin_moe as _rtx_mm
++
++            _rtx_mm.RTX_HADAMARD_BLOCK = self._rtx_rot
+         # MoE SP also enables HC SP, while HC SP can be enabled independently.
+         self.use_hc_sequence_parallel = is_hc_sequence_parallel_enabled(vllm_config)
+         self.layer_idx = extract_layer_index(prefix)
+@@ -431,6 +446,8 @@
+         hidden_states, block_input, injection = mlp_hc.combine_and_mix(
+             hidden_states, attn_out, injection
+         )
++        if self._rtx_rot:
++            block_input = _rtx_rotate(block_input, self._rtx_rot)
+         if self.use_sequence_parallel:
+             # MoE consumes local tokens and returns complete local outputs.
+             mlp_out = self.mlp(block_input, already_sequence_parallel=True)

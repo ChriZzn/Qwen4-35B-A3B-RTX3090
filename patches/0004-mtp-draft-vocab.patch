@@ -1,0 +1,49 @@
+diff -ruN a4/vllm/models/qwen4_exp/nvidia/mtp.py b4/vllm/models/qwen4_exp/nvidia/mtp.py
+--- a4/vllm/models/qwen4_exp/nvidia/mtp.py	2026-12-06 15:26:00
++++ b4/vllm/models/qwen4_exp/nvidia/mtp.py	2026-12-06 15:26:13
+@@ -496,7 +496,45 @@
+     def compute_logits(
+         self, hidden_states: torch.Tensor, spec_step_idx: int = 0
+     ) -> torch.Tensor | None:
++        sub = self._rtx_draft_head()
++        if sub is not None:
++            # [rtx3090] draft logits over the frequent rows only; the rest of the vocab gets -inf (a valid
++            # proposal distribution: rejection sampling against the full target head stays exact)
++            from vllm.model_executor.kernels.linear.mixed_precision.rtx_w8a16 import w8a16_linear
++
++            ids, w, s = sub
++            part = w8a16_linear(hidden_states, w, s)
++            out = torch.full(
++                (part.shape[0], self.config.vocab_size),
++                float("-inf"),
++                dtype=part.dtype,
++                device=part.device,
++            )
++            out.index_copy_(1, ids, part)
++            return out
+         return self.logits_processor(self.lm_head, hidden_states)
++
++    _rtx_sub = None
++    _rtx_sub_tried = False
++
++    def _rtx_draft_head(self):
++        """[rtx3090] (ids, int8 rows, scales) of the shared INT8 lm_head for RTX_MTP_VOCAB, built once."""
++        if self._rtx_sub_tried:
++            return self._rtx_sub
++        if getattr(self, "lm_head", None) is None:  # the proposer installs the target head after loading
++            return None
++        self._rtx_sub_tried = True
++        import os
++
++        path = os.environ.get("RTX_MTP_VOCAB", "/opt/qwen4-rtx3090/draft_vocab.pt")
++        w = getattr(self.lm_head, "weight_packed", None)
++        sc = getattr(self.lm_head, "weight_scale", None)
++        if not path or not os.path.exists(path) or w is None or w.dtype != torch.int8 or sc is None:
++            return None
++        ids = torch.load(path).to(device=w.device, dtype=torch.long)
++        ids = ids[ids < w.shape[0]].unique()
++        self._rtx_sub = (ids, w.index_select(0, ids).contiguous(), sc.reshape(-1).index_select(0, ids).contiguous())
++        return self._rtx_sub
+ 
+     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+         def remap_weight_names():

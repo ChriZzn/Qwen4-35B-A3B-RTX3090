@@ -1,0 +1,45 @@
+DFlash2 drafter: selector lookup tables in pinned host RAM (RTX_DRAFT_CODEBOOK_HOST=1), 254 MB of GPU memory for the KV
+cache. No effect when the variable is unset or another speculator is used.
+
+diff -ruN a10/vllm/model_executor/models/qwen3_dflash2.py b10/vllm/model_executor/models/qwen3_dflash2.py
+--- a10/vllm/model_executor/models/qwen3_dflash2.py	2026-12-07 15:21:13
++++ b10/vllm/model_executor/models/qwen3_dflash2.py	2026-12-07 15:21:13
+@@ -546,6 +546,26 @@
+         return super().embed_input_ids(input_ids) * self.input_embedding_scale
+ 
+ 
++def _rtx_codebooks_to_host(selector: nn.Module) -> None:
++    """[rtx3090] RTX_DRAFT_CODEBOOK_HOST=1: keep the selector's two [vocab, rank] lookup tables (254 MB in bf16) in pinned
++    host RAM, read through UVA views: a draft step gathers ~100 KB of rows, the GPU memory goes to the KV cache."""
++    import os
++
++    if os.environ.get("RTX_DRAFT_CODEBOOK_HOST", "0") != "1":
++        return
++    from vllm.utils.torch_utils import get_accelerator_view_from_cpu_tensor
++
++    selector._rtx_host_tables = []  # keeps the pinned pages alive
++    for p in (selector.predecessor_codebook, selector.successor_codebook):
++        if not p.is_cuda:
++            continue
++        host = torch.empty(p.shape, dtype=p.dtype, device="cpu", pin_memory=True)
++        host.copy_(p.data)
++        selector._rtx_host_tables.append(host)
++        p.data = get_accelerator_view_from_cpu_tensor(host)
++    torch.cuda.empty_cache()
++
++
+ class DFlash2Qwen3ForCausalLM(DFlashQwen3ForCausalLM):
+     # The speculator this is a draft model of (see SpeculativeDraftModel).
+     speculator_config_class = DFlash2SpeculatorConfig
+@@ -563,6 +583,11 @@
+             scale=float(draft_config.get("output_multiplier", 1.0)),
+             soft_cap=softcap if softcap > 0 else None,
+         )
++
++    def load_weights(self, weights):
++        loaded = super().load_weights(weights)
++        _rtx_codebooks_to_host(self.model.candidate_selector)
++        return loaded
+ 
+     def compute_candidates(
+         self, hidden_states: torch.Tensor

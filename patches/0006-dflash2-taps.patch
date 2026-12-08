@@ -1,0 +1,93 @@
+DFlash2 support for Qwen4 in vLLM: aux hidden-state taps on the Qwen4 target (block input after the HC mix) and
+"dflash" in the Qwen4Exp speculative-method whitelist.
+Adapted from tonyd2wild/Qwen4-35B-A3B-RTX3090 patches/qwen4_dflash2_taps.diff (Apache-2.0), rebased onto our
+patches 0001-0005. The patched files are part of vLLM (Apache-2.0, Copyright contributors to the vLLM project).
+Inactive unless a DFlash drafter is configured (no aux layers set -> no taps).
+
+diff -ruN a6/vllm/model_executor/models/config.py b6/vllm/model_executor/models/config.py
+--- a6/vllm/model_executor/models/config.py	2026-12-06 16:03:51
++++ b6/vllm/model_executor/models/config.py	2026-12-06 16:03:51
+@@ -1633,6 +1633,7 @@
+             "mtp",
+             "ngram",
+             "ngram_gpu",
++            "dflash",  # [rtx3090] DFlash2 drafter (RadixArk/Qwen4-35B-A3B-Dflash2)
+         }:
+             raise NotImplementedError(
+                 "Qwen4Exp speculative decoding supports only its native MTP "
+diff -ruN a6/vllm/models/qwen4_exp/nvidia/model.py b6/vllm/models/qwen4_exp/nvidia/model.py
+--- a6/vllm/models/qwen4_exp/nvidia/model.py	2026-12-06 16:03:50
++++ b6/vllm/models/qwen4_exp/nvidia/model.py	2026-12-06 16:03:51
+@@ -45,6 +45,10 @@
+     SupportsReplaySSM,
+     _require_is_multimodal,
+ )
++from vllm.model_executor.models.interfaces import (  # [rtx3090] DFlash2 target taps
++    EagleModelMixin,
++    SupportsEagle3,
++)
+ from vllm.model_executor.models.qwen3_5 import (
+     Qwen3_5ForConditionalGeneration,
+     Qwen3_5Model,
+@@ -374,6 +378,7 @@
+         input_ids: torch.Tensor | None,
+         query_start_loc: torch.Tensor | None,
+         ngram_context: torch.Tensor | None,
++        aux_out: list | None = None,
+     ) -> tuple[torch.Tensor, BlockOutput, torch.Tensor]:
+         if prev_block_output is None:
+             assert prev_injection is None
+@@ -407,6 +412,9 @@
+         if self.use_hc_sequence_parallel:
+             # Positions retain the full token axis for both text and MRoPE inputs.
+             block_input = sp_all_gather(block_input)[: positions.shape[-1]]
++        if aux_out is not None:
++            # [rtx3090] DFlash2 tap: the block input after the HC mix (clone: it can be a reused workspace)
++            aux_out.append(block_input.clone())
+         if self.layer_type == "linear_attention":
+             attn_out = self.linear_attn(hidden_states=block_input)
+         elif self.layer_type in _QSA_LAYER_TYPES:
+@@ -490,7 +498,7 @@
+             moe.experts.update_expert_map()
+ 
+ 
+-class Qwen4ExpModel(nn.Module):
++class Qwen4ExpModel(nn.Module, EagleModelMixin):
+     hf_to_vllm_mapper = Qwen3_5Model.hf_to_vllm_mapper | _EXTRA_WEIGHTS_MAPPER
+ 
+     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
+@@ -674,6 +682,7 @@
+                 query_start_loc,
+                 ngram_context,
+             )
++        aux_hidden_states: list = []
+         for layer_idx, layer in islice(
+             enumerate(self.layers), self.start_layer, self.end_layer
+         ):
+@@ -693,6 +702,9 @@
+                 input_ids=input_ids,
+                 query_start_loc=query_start_loc,
+                 ngram_context=ngram_context,
++                aux_out=(
++                    aux_hidden_states if layer_idx in self.aux_hidden_state_layers else None
++                ),
+             )
+             if deepstack_input_embeds is not None and layer_idx < len(
+                 deepstack_input_embeds
+@@ -760,6 +772,8 @@
+             # this tensor is needed by the final mixer regardless).
+             num_tokens = multi_hidden.shape[0]
+             self._mtp_hidden_buffer[:num_tokens].copy_(multi_hidden)
++        if aux_hidden_states:
++            return sample_hidden_states, aux_hidden_states
+         return sample_hidden_states
+ 
+     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+@@ -816,6 +830,7 @@
+     Qwen4ExpMixtureOfExperts,
+     IsHybrid,
+     SupportsReplaySSM,
++    SupportsEagle3,
+ ):
+     # The QSA indexer is not listed: quant configs read this mapping before the
+     # model is built, and `Qwen4ExpQSAAttention` fuses `indexer.index_qk_proj`

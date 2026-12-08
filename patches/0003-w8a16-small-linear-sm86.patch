@@ -1,0 +1,274 @@
+diff -ruN a3/vllm/model_executor/kernels/linear/__init__.py b3/vllm/model_executor/kernels/linear/__init__.py
+--- a3/vllm/model_executor/kernels/linear/__init__.py	2026-12-06 14:45:02
++++ b3/vllm/model_executor/kernels/linear/__init__.py	2026-12-06 14:45:03
+@@ -562,8 +562,13 @@
+ }
+ 
+ # in priority/performance order (when available)
++from vllm.model_executor.kernels.linear.mixed_precision.rtx_w8a16 import (  # [rtx3090]
++    RtxW8A16LinearKernel,
++)
++
+ _POSSIBLE_KERNELS: dict[PlatformEnum, list[type[MPLinearKernel]]] = {
+     PlatformEnum.CUDA: [
++        RtxW8A16LinearKernel,  # [rtx3090] first: claims only 8-bit per-channel on sm86
+         CutlassW4A8LinearKernel,
+         MacheteLinearKernel,
+         MarlinLinearKernel,
+diff -ruN a3/vllm/model_executor/kernels/linear/mixed_precision/rtx_w8a16.py b3/vllm/model_executor/kernels/linear/mixed_precision/rtx_w8a16.py
+--- a3/vllm/model_executor/kernels/linear/mixed_precision/rtx_w8a16.py	1970-01-01 01:00:00
++++ b3/vllm/model_executor/kernels/linear/mixed_precision/rtx_w8a16.py	2026-12-07 20:39:29
+@@ -0,0 +1,214 @@
++"""INT8 weight-only linear (W8A16, per-output-channel fp scales) for SM86, replacing Marlin for 8-bit layers.
++
++Weights stay in their plain [N, K] int8 layout (compressed-tensors 8-bit packing is 4 bytes per int32 with a +128
++offset, so unpacking is a view and a subtract, no extra memory).
++
++  M <= SMALL_M : split-K GEMV, fp32 atomic-free: partials into a shared workspace, the last CTA per N tile
++                 (atomic ticket) reduces, scales and writes bf16 (one launch, CUDA-graph safe)
++  M >  SMALL_M : tiled GEMM with in-register int8 -> bf16 dequant (tl.dot, fp32 accumulate)
++"""
++import torch
++
++from vllm.triton_utils import tl, triton
++
++SMALL_M = 32
++_WS = {}
++
++
++def unpack_ct_int8(packed: torch.Tensor, n: int, k: int) -> torch.Tensor:
++    """compressed-tensors pack-quantized 8-bit int32 [N, K/4] -> int8 [N, K]."""
++    u8 = packed.contiguous().view(torch.uint8).reshape(n, -1)[:, :k]
++    return (u8.to(torch.int16) - 128).to(torch.int8).contiguous()
++
++
++def _workspace(dev):
++    # one workspace per CUDA stream: the shared expert runs on an aux stream concurrently with the router
++    key = (str(dev), torch.cuda.current_stream(dev).cuda_stream)
++    if key not in _WS:
++        # up to 16 splits x 16 rows x 262144 columns would be too much: size for the dense layers (N <= 16384)
++        _WS[key] = (torch.empty(8 * SMALL_M * 16384, dtype=torch.float32, device=dev),
++                    torch.zeros(4096, dtype=torch.int32, device=dev))
++    return _WS[key]
++
++
++@triton.jit
++def _gemv_splitk_kernel(x_ptr, w_ptr, s_ptr, ws_ptr, tk_ptr, y_ptr, M, N, K, stride_x, stride_y,
++                        K_PER: tl.constexpr, SPLIT: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr,
++                        BLOCK_K: tl.constexpr, HAS_SCALE: tl.constexpr = True):
++    pid_n = tl.program_id(0)
++    pid_k = tl.program_id(1)
++    offs_m = tl.arange(0, BLOCK_M)
++    offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
++    mmask = offs_m < M
++    nmask = offs_n < N
++    acc = tl.zeros([BLOCK_M, BLOCK_N], dtype=tl.float32)
++    k0 = pid_k * K_PER
++    for kk in tl.range(0, K_PER, BLOCK_K):
++        offs_k = k0 + kk + tl.arange(0, BLOCK_K)
++        kmask = offs_k < K
++        x = tl.load(x_ptr + offs_m[:, None] * stride_x + offs_k[None, :], mask=mmask[:, None] & kmask[None, :],
++                    other=0.0)
++        w = tl.load(w_ptr + offs_n[:, None] * K + offs_k[None, :], mask=nmask[:, None] & kmask[None, :], other=0)
++        acc += tl.dot(x, tl.trans(w.to(tl.bfloat16)), out_dtype=tl.float32)
++    if HAS_SCALE:
++        scale = tl.load(s_ptr + offs_n, mask=nmask, other=0.0).to(tl.float32)
++    else:
++        scale = tl.full([BLOCK_N], 1.0, tl.float32)
++    ymask = mmask[:, None] & nmask[None, :]
++    if SPLIT == 1:
++        tl.store(y_ptr + offs_m[:, None] * stride_y + offs_n[None, :], (acc * scale[None, :]).to(tl.bfloat16),
++                 mask=ymask)
++    else:
++        tl.store(ws_ptr + (pid_k * BLOCK_M + offs_m[:, None]) * N + offs_n[None, :], acc, mask=ymask)
++        tl.debug_barrier()
++        ticket = tl.atomic_add(tk_ptr + pid_n, 1, sem="acq_rel", scope="gpu")
++        if ticket == SPLIT - 1:
++            acc = tl.zeros([BLOCK_M, BLOCK_N], dtype=tl.float32)
++            for sk in tl.static_range(SPLIT):
++                acc += tl.load(ws_ptr + (sk * BLOCK_M + offs_m[:, None]) * N + offs_n[None, :], mask=ymask,
++                               other=0.0, cache_modifier=".cg")
++            tl.store(tk_ptr + pid_n, 0)
++            tl.store(y_ptr + offs_m[:, None] * stride_y + offs_n[None, :],
++                     (acc * scale[None, :]).to(tl.bfloat16), mask=ymask)
++
++
++@triton.jit
++def _gemm_kernel(x_ptr, w_ptr, s_ptr, y_ptr, M, N, K, stride_x, stride_y,
++                 BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr, GROUP_M: tl.constexpr):
++    pid = tl.program_id(0)
++    num_m = tl.cdiv(M, BLOCK_M)
++    num_n = tl.cdiv(N, BLOCK_N)
++    group = GROUP_M * num_n
++    gid = pid // group
++    first_m = gid * GROUP_M
++    gsz = tl.minimum(num_m - first_m, GROUP_M)
++    pid_m = first_m + (pid % group) % gsz
++    pid_n = (pid % group) // gsz
++    offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
++    offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
++    offs_k = tl.arange(0, BLOCK_K)
++    acc = tl.zeros([BLOCK_M, BLOCK_N], dtype=tl.float32)
++    for k0 in tl.range(0, K, BLOCK_K):
++        kk = k0 + offs_k
++        x = tl.load(x_ptr + offs_m[:, None] * stride_x + kk[None, :], mask=(offs_m[:, None] < M) & (kk[None, :] < K),
++                    other=0.0)
++        w = tl.load(w_ptr + offs_n[None, :] * K + kk[:, None], mask=(offs_n[None, :] < N) & (kk[:, None] < K),
++                    other=0)
++        acc += tl.dot(x, w.to(tl.bfloat16), out_dtype=tl.float32)
++    scale = tl.load(s_ptr + offs_n, mask=offs_n < N, other=0.0).to(tl.float32)
++    tl.store(y_ptr + offs_m[:, None] * stride_y + offs_n[None, :], (acc * scale[None, :]).to(tl.bfloat16),
++             mask=(offs_m[:, None] < M) & (offs_n[None, :] < N))
++
++
++def _gemv_config(N, K, M):
++    """(BLOCK_M, BLOCK_N, SPLIT), from kernels/sweep_gemv.py on the 3090 (M=5, weights not in L2)."""
++    block_m = 16 if M <= 16 else 32
++    max_split = 8 * 32 * 16384 // (block_m * N)
++    split = 1
++    if N >= 1024:  # 32 rows per CTA; split K only until ~128 CTAs, never below 512 columns
++        block_n, want, min_k = 32, 120, 512
++    else:  # routers and other tiny N: 16 rows, as many splits as 256 columns allow
++        block_n, want, min_k = 16, 160, 256
++    tiles = triton.cdiv(N, block_n)
++    while tiles * split < want and K // (split * 2) >= min_k and split * 2 <= max_split:
++        split *= 2
++    return block_m, block_n, split
++
++
++def w8a16_linear(x: torch.Tensor, w: torch.Tensor, s: torch.Tensor, out: torch.Tensor | None = None):
++    """x [M, K] bf16, w [N, K] int8, s [N] (fp32/bf16) -> y [M, N] bf16."""
++    x2 = x.reshape(-1, x.shape[-1])
++    if x2.stride(-1) != 1:
++        x2 = x2.contiguous()
++    M, K = x2.shape
++    N = w.shape[0]
++    y = torch.empty(M, N, dtype=torch.bfloat16, device=x.device) if out is None else out
++    if M <= SMALL_M and N <= 16384:
++        ws, tk = _workspace(x.device)
++        block_m, block_n, split = _gemv_config(N, K, M)
++        _gemv_splitk_kernel[(triton.cdiv(N, block_n), split)](
++            x2, w, s, ws, tk, y, M, N, K, x2.stride(0), y.stride(0), K_PER=K // split, SPLIT=split,
++            BLOCK_M=block_m, BLOCK_N=block_n, BLOCK_K=128 if (K // split) % 128 == 0 else 64, num_warps=4, num_stages=3)
++    elif M <= SMALL_M:  # very wide (lm_head): no split, wide N tiles
++        _gemv_splitk_kernel[(triton.cdiv(N, 64), 1)](
++            x2, w, s, x2, x2, y, M, N, K, x2.stride(0), y.stride(0), K_PER=K, SPLIT=1,
++            BLOCK_M=16 if M <= 16 else 32, BLOCK_N=64, BLOCK_K=128, num_warps=4, num_stages=3)
++    else:
++        bm = 64 if M <= 128 else 128
++        bn = 128
++        grid = (triton.cdiv(M, bm) * triton.cdiv(N, bn),)
++        _gemm_kernel[grid](x2, w, s, y, M, N, K, x2.stride(0), y.stride(0), BLOCK_M=bm, BLOCK_N=bn, BLOCK_K=64,
++                           GROUP_M=8, num_warps=8 if bm == 128 else 4, num_stages=3)
++    return y.reshape(*x.shape[:-1], N)
++
++
++def small_linear(x: torch.Tensor, w: torch.Tensor):
++    """BF16 y = x @ w^T for tiny N (routers, in_proj_ba, indexer) at small M: one split-K launch."""
++    x2 = x.reshape(-1, x.shape[-1])
++    if x2.stride(-1) != 1:
++        x2 = x2.contiguous()
++    M, K = x2.shape
++    N = w.shape[0]
++    y = torch.empty(M, N, dtype=x.dtype, device=x.device)
++    ws, tk = _workspace(x.device)
++    block_m, block_n, split = _gemv_config(N, K, M)
++    _gemv_splitk_kernel[(triton.cdiv(N, block_n), split)](
++        x2, w, x2, ws, tk, y, M, N, K, x2.stride(0), y.stride(0), K_PER=K // split, SPLIT=split,
++        BLOCK_M=block_m, BLOCK_N=block_n, BLOCK_K=128 if (K // split) % 128 == 0 else 64, HAS_SCALE=False,
++        num_warps=4, num_stages=3)
++    return y.reshape(*x.shape[:-1], N)
++
++
++# ---------------------------------------------------------------- vLLM kernel class
++import os
++
++from vllm.model_executor.kernels.linear.mixed_precision.MPLinearKernel import MPLinearKernel, MPLinearLayerConfig
++from vllm.model_executor.parameter import BasevLLMParameter, permute_param_layout_
++from vllm.platforms import current_platform
++from vllm.scalar_type import scalar_types
++
++
++class RtxW8A16LinearKernel(MPLinearKernel):
++    """[rtx3090] 8-bit symmetric per-channel weights in their plain int8 layout, split-K GEMV / dequant GEMM."""
++
++    @classmethod
++    def get_min_capability(cls) -> int:
++        return 80
++
++    @classmethod
++    def can_implement(cls, c: MPLinearLayerConfig) -> tuple[bool, str | None]:
++        if os.environ.get("RTX_W8A16", "1") != "1":
++            return False, "RTX_W8A16=0"
++        if not (current_platform.is_cuda() and current_platform.is_device_capability(86)):
++            return False, "RtxW8A16 targets sm86"
++        if c.weight_type != scalar_types.uint8b128:
++            return False, "8-bit symmetric weights only"
++        if c.group_size not in (-1, c.full_weight_shape[0]):
++            return False, "per-channel scales only"
++        if c.zero_points:
++            return False, "no zero points"
++        if c.act_type != torch.bfloat16:
++            return False, "bf16 activations only"
++        return True, None
++
++    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
++        def tw(x: BasevLLMParameter) -> BasevLLMParameter:
++            permute_param_layout_(x, input_dim=1, output_dim=0, packed_dim=1)
++            n, kp = x.data.shape
++            x.data = unpack_ct_int8(x.data, n, kp * 4)
++            return x
++
++        def ts(x: BasevLLMParameter) -> BasevLLMParameter:
++            permute_param_layout_(x, input_dim=1, output_dim=0)
++            x.data = x.data.reshape(-1).to(torch.float32).contiguous()
++            return x
++
++        self._transform_param(layer, self.w_q_name, tw)
++        self._transform_param(layer, self.w_s_name, ts)
++
++    def apply_weights(self, layer: torch.nn.Module, x: torch.Tensor, bias: torch.Tensor | None = None):
++        w_q, w_s, _ = self._get_weight_params(layer)
++        y = w8a16_linear(x, w_q, w_s)
++        if bias is not None:
++            y = y + bias
++        return y
+diff -ruN a3/vllm/model_executor/layers/linear.py b3/vllm/model_executor/layers/linear.py
+--- a3/vllm/model_executor/layers/linear.py	2026-12-06 14:45:03
++++ b3/vllm/model_executor/layers/linear.py	2026-12-06 14:45:03
+@@ -233,7 +233,35 @@
+             current_platform.is_cuda_alike() or current_platform.is_xpu()
+         ):
+             return linear_batch_invariant(x, layer.weight, bias)
++        global _RTX_SMALL_LINEAR
++        if _RTX_SMALL_LINEAR is None:
++            _RTX_SMALL_LINEAR = _rtx_small_linear_enabled()
++        w = layer.weight
++        if (
++            _RTX_SMALL_LINEAR
++            and bias is None
++            and w.dim() == 2
++            and w.shape[0] <= 1024
++            and w.shape[1] % 64 == 0
++            and w.dtype == torch.bfloat16
++            and x.dtype == torch.bfloat16
++            and x.is_cuda
++            and x.numel() // x.shape[-1] <= 32
++        ):
++            # [rtx3090] routers, in_proj_ba, indexer, shared-expert gate: one split-K launch instead of cuBLAS
++            from vllm.model_executor.kernels.linear.mixed_precision.rtx_w8a16 import small_linear
++
++            return small_linear(x, w)
+         return self._gemm_impl(layer, x, layer.weight, bias)
++
++
++_RTX_SMALL_LINEAR = None  # resolved lazily (platform known at first call)
++
++
++def _rtx_small_linear_enabled() -> bool:
++    import os
++
++    return os.environ.get("RTX_SMALL_LINEAR", "1") == "1" and current_platform.is_device_capability(86)
+ 
+ 
+ def apply_flattened(

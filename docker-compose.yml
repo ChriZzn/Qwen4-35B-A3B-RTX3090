@@ -1,0 +1,58 @@
+# Qwen4-35B-A3B on one RTX 3090 (vLLM qwen4 image + sm86 patches). Settings live in .env (see .env.example).
+#
+#   docker compose build              # official vllm/vllm-openai:qwen4 + patches/ (a minute)
+#   docker compose up -d              # needs the converted checkpoint in ./models/$CHECKPOINT (see README)
+#   docker compose logs -f qwen4
+#
+# OpenAI API on http://$BIND:$PORT/v1, model "qwen4-35b-a3b". GET /health when it is up.
+name: qwen4-rtx3090
+
+services:
+  qwen4:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile
+    image: ${IMAGE:-qwen4-rtx3090:latest}
+    restart: ${RESTART:-unless-stopped}
+    logging:
+      driver: json-file
+      options:
+        max-size: 20m
+        max-file: "3"
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+    ipc: host
+    ports:
+      - "${BIND:-127.0.0.1}:${PORT:-8000}:8000"
+    volumes:
+      - ${MODELS_DIR:-./models}:/models:ro
+      - vllm-cache:/root/.cache
+    environment:
+      VLLM_USE_RUST_FRONTEND: "1"
+      VLLM_SPARSE_INDEXER_MAX_LOGITS_MB: "64"
+      PYTORCH_CUDA_ALLOC_CONF: "expandable_segments:True"
+      RTX_HC_INT8: ${RTX_HC_INT8:-1}
+      RTX_W8A16: ${RTX_W8A16:-1}
+      RTX_SMALL_LINEAR: ${RTX_SMALL_LINEAR:-1}
+      RTX_EMBED_HOST: ${RTX_EMBED_HOST:-1}
+      RTX_DRAFT_CODEBOOK_HOST: ${RTX_DRAFT_CODEBOOK_HOST:-1}   # SPEC=dflash only
+      RTX_DFLASH_VOCAB: ${RTX_DFLASH_VOCAB-/opt/qwen4-rtx3090/draft_vocab_multi.pt}   # SPEC=dflash; empty = full head
+      VLLM_API_KEY: ${VLLM_API_KEY:-}
+    entrypoint: ["/bin/bash", "/opt/qwen4-rtx3090/serve.sh"]
+    env_file:
+      - path: .env
+        required: false
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=4)"]
+      interval: 30s
+      timeout: 5s
+      start_period: 900s
+      retries: 3
+
+volumes:
+  vllm-cache:
