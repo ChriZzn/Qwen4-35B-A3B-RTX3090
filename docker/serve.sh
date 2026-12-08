@@ -14,7 +14,7 @@ WATERMARK=${WATERMARK:-0.1}        # share of the KV pool kept free when admitti
 KV=${KV:-fp8}
 VISION=${VISION:-host}             # host: vision tower in pinned host RAM (keeps 256k) | gpu (~0.9 GiB less KV) | 0 text-only
 IMAGE_PIXELS=${IMAGE_PIXELS:-1622400}   # images are resized to at most this many pixels (~1,600 tokens)
-IMAGES=${IMAGES:-4}                # images per request
+IMAGES=${IMAGES:-50}               # images per request (agents resend all earlier screenshots)
 ALIASES=${ALIASES:-qwen4-35b-a3b}
 
 ARGS=(--served-model-name $ALIASES --trust-remote-code --host 0.0.0.0 --port 8000

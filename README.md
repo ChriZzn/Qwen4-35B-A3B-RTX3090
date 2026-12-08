@@ -9,7 +9,7 @@ n-gram table in host RAM).
 - OpenAI-compatible API: chat, completions, tool calls (`qwen4` parser), reasoning parser, strict JSON schema,
   streaming with usage. Model `qwen4-35b-a3b`. Default `reasoning_effort: low` (per request overridable).
 - One request up to 262,144 tokens; 16 requests decode together and share a 266k-token fp8 KV pool.
-- Images (up to 4 per request, resized to at most ~1.6 MP / ~1,600 tokens): the vision tower lives in host RAM, so
+- Images (up to 50 per request, resized to at most ~1.6 MP / ~1,600 tokens): the vision tower lives in host RAM, so
   it costs no KV; a new 1560x1040 image adds ~0.6 s, a repeated one is a prefix-cache hit.
 - Prefix caching for multi-turn, shared system prompts, partial prefixes and returns after eviction.
 - Speculative decoding (lossless): a DFlash2 drafter (INT8, draft length by load), or the built-in MTP head.
@@ -86,7 +86,9 @@ it does. It has the **best quality measured here (KL 0.047, top-1 93.5%)** and w
 ```bash
 git clone https://github.com/ChriZzn/Qwen4-35B-A3B-RTX3090.git qwen4-rtx3090 && cd qwen4-rtx3090
 cp .env.example .env              # MODELS_DIR, CHECKPOINT, BIND, PORT, SEQS, LEN, ...
-# model preparation once (below) -> $MODELS_DIR/q4-gptq-asym-c4-rot128
+# the finished checkpoint and drafter, 33.5 GB (or make them yourself, see Model preparation)
+hf download chrizzn/Qwen4-35B-A3B-RTX3090-GPTQ-INT4 --local-dir models/q4-gptq-asym-c4-rot128
+mv models/q4-gptq-asym-c4-rot128/dflash2-int8 models/
 docker compose build              # official image + patches/ (about a minute)
 docker compose up -d              # first start 6-8 min (weights from disk, CUDA graphs)
 curl http://127.0.0.1:8000/v1/chat/completions -H 'Content-Type: application/json' -d '{
@@ -95,8 +97,7 @@ python3 bench/api_checks.py       # tools, strict JSON, reasoning, streaming, mu
 ```
 
 Needs: an NVIDIA driver recent enough for the `vllm/vllm-openai:qwen4` image (tested: 595.112 / CUDA 13.2 and 620.70 / CUDA 13.5, same speed), Docker with
-the NVIDIA container runtime, 32 GB RAM (11.5 GB of it pinned for the n-gram table), ~150 GB disk during preparation
-(BF16 download), ~20 GB after (the converted checkpoint hard-links the NVFP4 table).
+the NVIDIA container runtime, 32 GB RAM (11.5 GB of it pinned for the n-gram table), ~34 GB disk for the checkpoint.
 
 ### Settings (`.env`)
 
@@ -111,7 +112,7 @@ the NVIDIA container runtime, 32 GB RAM (11.5 GB of it pinned for the n-gram tab
 | `DRAFTER` / `DRAFT_SCHEDULE` | /models/dflash2-int8 / [[1,3,4],[4,16,2]] | `dflash` only: drafter path; [from, to running requests, draft tokens] |
 | `DEFAULT_EFFORT` | low | `reasoning_effort` when a request sets none (`xhigh`, `high`, `low`, `off`) |
 | `VISION` | host | `host`: images, vision tower (0.83 GiB) in pinned host RAM, 256k kept; `gpu`: on the GPU (needs ~0.9 GiB lower `KVMEM`, so `LEN` <= ~185k); `0`: text-only |
-| `IMAGE_PIXELS` / `IMAGES` | 1622400 / 4 | largest image after resizing (pixels) / images per request |
+| `IMAGE_PIXELS` / `IMAGES` | 1622400 / 50 | largest image after resizing (pixels) / images per request |
 | `BIND`, `PORT` | 127.0.0.1, 8000 | set `BIND=0.0.0.0` and `VLLM_API_KEY` to serve other machines |
 | `ALIASES` | `qwen4-35b-a3b` | served model name; several separated by spaces |
 
@@ -119,6 +120,10 @@ GPU memory is tight by design (24.0 of 24.5 GB in use after the full benchmark s
 with MTP on (4.3e9 fails during CUDA graph capture) or 3.35e9 with `dflash` (7 draft tokens at 3.6e9 crashed under load).
 
 ## Model preparation
+
+Only if you want to make the checkpoint yourself; the result is on Hugging Face:
+[chrizzn/Qwen4-35B-A3B-RTX3090-GPTQ-INT4](https://huggingface.co/chrizzn/Qwen4-35B-A3B-RTX3090-GPTQ-INT4). It works only with the patched image from this repository.
+Needs ~150 GB of disk.
 
 From the BF16 release (`Qwen/Qwen4-35B-A3B`, 114 GB), on the serving machine, with the server stopped (the conversion
 uses ~12 GB of GPU, ~8 GB of pinned host RAM for activations and 11.5 GB for the NVFP4 table). ~1.5 h on the machine above.
@@ -256,5 +261,5 @@ bar), NInfer (baseline).
 ## License
 
 Apache-2.0 (see `LICENSE`). The patches modify [vLLM](https://github.com/vllm-project/vllm) (Apache-2.0, Copyright contributors to
-the vLLM project); patch `0006` is adapted from tonyd2wild/Qwen4-35B-A3B-RTX3090 (Apache-2.0). The model and drafter weights are not
-part of this repository and have their own licenses.
+the vLLM project); patch `0006` is adapted from tonyd2wild/Qwen4-35B-A3B-RTX3090 (Apache-2.0). The weights on Hugging Face are derived from
+Qwen/Qwen4-35B-A3B and RadixArk/Qwen4-35B-A3B-Dflash2 (both Apache-2.0).

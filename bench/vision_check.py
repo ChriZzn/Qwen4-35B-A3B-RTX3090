@@ -47,6 +47,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--url", default="http://127.0.0.1:8000/v1/chat/completions")
     ap.add_argument("--model", default="qwen4-35b-a3b")
+    ap.add_argument("--many", type=int, default=20, help="images in the last check (1365x768 each, all different)")
     args = ap.parse_args()
     red = png(512, 512, [(156, 156, 356, 356, (220, 30, 30))])
     three = png(640, 480, [(60, 60, 180, 180, (30, 160, 60)), (260, 200, 380, 320, (30, 160, 60)),
@@ -61,6 +62,11 @@ def main():
         ("4 images", [red, three, big, red], "How many images did I send? Answer with a number.",
          lambda a: "4" in a or "four" in a.lower()),
     ]
+    cols = {"red": (220, 30, 30), "green": (30, 160, 60), "blue": (30, 60, 200), "yellow": (240, 200, 20)}
+    last = "blue"  # every image differs in position and colour; only the last one is asked for
+    many = [png(1365, 768, [(20 + 23 * i, 100 + 7 * i, 180 + 23 * i, 260 + 7 * i, cols[last if i == args.many - 1 else ("red", "green", "yellow")[i % 3]])])
+            for i in range(args.many)]
+    tests.append((f"{args.many} images", many, "What colour is the square in the last image? Answer with one word.", lambda a: last in a.lower()))
     fails = 0
     for name, imgs, q, ok in tests:
         try:
